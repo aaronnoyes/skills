@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""notes: the small, predictable parts of a plain-file second brain.
+
+Judgment (what an item means, where it goes) belongs to the skills and you.
+This script only finds the store, appends to the inbox, builds the index,
+searches, checks for loose ends, and syncs. Standard library only.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import unquote
+
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "notes" / "config.json"
+SETTINGS = "notes.json"
+INDEX = "INDEX.md"
+CUSTOM = "custom.md"
+
+# A store without notes.json gets these. Its own file overrides them.
+DEFAULTS = {
+    "inbox": "inbox.md",
+    "categories": {
+        "actions": {"file": "actions.md", "holds": "Next physical steps I've committed to"},
+        "projects": {"file": "projects.md", "holds": "Outcomes that take more than one step"},
+        "waiting": {"file": "waiting.md", "holds": "Things someone else owes me"},
+        "later": {"file": "later.md", "holds": "Not now: things I might do, or want back on a date"},
+    },
+    "project_notes": "projects",
+    "reference": "reference",
+    "scripts": "scripts",
+    "done": "archive/done.md",
+    "review_log": "reviews/log.md",
+    "max_file_kb": 1024,
+    "waiting_days": 7,
+    "action_days": 30,
+}
+SKIP_DIRS = {"node_modules", "venv", "env", "__pycache__", "target", "dist", "build"}
+TAG = re.compile(r"(?<!\S)\+([a-z0-9][a-z0-9-]*)")
+DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# Only a date that starts the line means "bring this back then".
+DUE = re.compile(r"^- (?:\[ \] )?(\d{4}-\d{2}-\d{2})\b")
+ADDED = re.compile(r"\(added (\d{4}-\d{2}-\d{2})\)")
+LINK = re.compile(r"\]\((?:<([^>]+)>|([^)\s]+))")
+
+
+def die(msg):
+    sys.exit(f"notes: {msg}")
+
+
+def warn(msg):
+    print(f"warning: {msg}", file=sys.stderr)
+
+
+def read_json(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        die(f"can't read {path}: {e}")
+    if not isinstance(data, dict):
+        die(f"{path} should hold a JSON object")
+    return data
+
+
+class Store:
+    def __init__(self):
+        conf = read_json(CONFIG) if CONFIG.exists() else {}
+        where = os.environ.get("NOTES_STORE") or conf.get("store")
+        if not where:
+            die("no store set up on this machine. Run /setup-notes")
+        self.root = Path(where).expanduser().resolve()
+        if not self.root.is_dir():
+            die(f"the store {self.root} doesn't exist")
+        own = self.root / SETTINGS
+        self.settings = {**DEFAULTS, **(read_json(own) if own.exists() else {})}
+        self.sync = conf.get("sync", "auto")
+        if self.sync == "auto":
+            self.sync = "git" if (self.root / ".git").exists() else "none"
+
+    def path(self, rel):
+        p = (self.root / rel).resolve()
+        if p != self.root and self.root not in p.parents:
+            die(f"{rel} is outside the store")
+        return p
+
+    def text(self, rel):
+        p = self.path(rel)
+        return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+
+    def category(self, name):
+        entry = self.settings["categories"].get(name)
+        return entry["file"] if entry else None
+
+    def files(self):
+        """Every file worth looking at. In a git repo, ignored files are left out."""
+        if (self.root / ".git").exists():
+            r = self.git("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+            if r.returncode == 0:
+                names = sorted(set(filter(None, r.stdout.split("\0"))))
+                return [n for n in names if (self.root / n).is_file() and not self.skipped(n)]
+        found = []
+        for base, dirs, names in os.walk(self.root):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+            found += [(Path(base) / n).relative_to(self.root).as_posix() for n in names]
+        return sorted(n for n in found if not self.skipped(n))
+
+    @staticmethod
+    def skipped(name):
+        parts = Path(name).parts
+        return any(p in SKIP_DIRS or p.startswith(".") for p in parts)
+
+    # --- sync -----------------------------------------------------------
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True)
+
+    def has_upstream(self):
+        return self.git("rev-parse", "--abbrev-ref", "@{upstream}").returncode == 0
+
+    def custom(self, step):
+        cmd = self.sync.get(step)
+        if cmd and subprocess.run(cmd, shell=True, cwd=self.root).returncode:
+            warn(f"the '{step}' sync command failed")
+            return False
+        return True
+
+    def pull(self):
+        if isinstance(self.sync, dict):
+            return self.custom("before")
+        if self.sync != "git" or not self.has_upstream():
+            return True
+        r = self.git("pull", "--rebase", "--autostash")
+        if r.returncode:
+            self.git("rebase", "--abort")
+            warn("couldn't pull; the store may be out of date: " + r.stderr.strip())
+            return False
+        return True
+
+    def push(self, message, paths):
+        """Record only the given paths, so unrelated edits are never swept in."""
+        if isinstance(self.sync, dict):
+            return self.custom("after")
+        if self.sync != "git":
+            return True
+        r = self.git("add", "-A", "--", *paths)
+        if r.returncode:
+            warn("git add failed: " + r.stderr.strip())
+            return False
+        if self.git("diff", "--cached", "--quiet", "--", *paths).returncode:
+            r = self.git("commit", "-m", message, "--", *paths)
+            if r.returncode:
+                warn("git commit failed: " + (r.stderr or r.stdout).strip())
+                return False
+        if not self.has_upstream():
+            warn("saved here only: this branch has no upstream to push to")
+            return True
+        r = self.git("push")
+        if r.returncode and self.pull():
+            r = self.git("push")
+        if r.returncode:
+            warn("saved here but NOT pushed: " + r.stderr.strip())
+            return False
+        return True
+
+
+# --- notes ---------------------------------------------------------------
+def describe(rel, text):
+    """Return (title, summary, has_own_summary) for a note or script."""
+    title, summary, body = Path(rel).stem, "", text
+    if rel.endswith(".md"):
+        m = re.match(r"---\n(.*?)\n---\n?", text, re.S)
+        if m:
+            body = text[m.end():]
+            s = re.search(r"^summary:[ \t]*(.+)$", m.group(1), re.M)
+            if s:
+                summary = s.group(1).strip().strip("\"'")
+        h = re.search(r"^# (.+)$", body, re.M)
+        if h:
+            title = h.group(1).strip()
+        if summary:
+            return title, summary, True
+        # No summary yet: fall back to the first paragraph, unwrapped.
+        para = []
+        for line in body.splitlines():
+            line = line.strip().lstrip("> ").strip()
+            if line and not line.startswith(("#", "|", "```")):
+                para.append(line)
+            elif para:
+                break
+        text = " ".join(para)
+        return title, text if len(text) <= 140 else text[:139].rsplit(" ", 1)[0] + "…", False
+    for line in text.splitlines()[:15]:
+        m = re.match(r"\s*(?:#|//|--|\"\"\")\s*(?!!)(\w.*)", line)
+        if m and not line.startswith("#!"):
+            return Path(rel).name, m.group(1).strip(' "')[:140], True
+    return Path(rel).name, "", False
+
+
+def entries(store):
+    """Yield (area, rel, title, summary, ok) for everything the index covers."""
+    s = store.settings
+    areas = [s["project_notes"], s["reference"], s["scripts"]]
+    for rel in store.files():
+        area = next((a for a in areas if rel.startswith(a.rstrip("/") + "/")), None)
+        if not area or Path(rel).name in ("README.md", "_template.md"):
+            continue
+        if rel.endswith(".md") or area == s["scripts"]:
+            yield (area, rel, *describe(rel, store.text(rel)))
+        else:
+            yield area, rel, Path(rel).name, "", True
+
+
+def render_index(store):
+    out = ["# Index", "", "Built by `notes index`. Don't edit: change a note's `summary:` instead."]
+    area = None
+    for a, rel, title, summary, _ in sorted(entries(store)):
+        if a != area:
+            out += ["", f"## {a}", ""]
+            area = a
+        link = f"<{rel}>" if re.search(r"[\s()]", rel) else rel
+        out.append(f"- [{title}]({link})" + (f": {summary}" if summary else ""))
+    return "\n".join(out) + "\n"
+
+
+# --- commands ------------------------------------------------------------
+def cmd_where(store, args):
+    print(json.dumps({"store": str(store.root), "sync": store.sync,
+                      "today": dt.date.today().isoformat(), **store.settings}, indent=2))
+    custom = re.sub(r"<!--.*?-->", "", store.text(CUSTOM), flags=re.S).strip()
+    if custom:
+        print(f"\n--- {CUSTOM}: the user's own instructions for this store ---\n{custom}")
+
+
+def cmd_capture(store, args):
+    text = sys.stdin.read() if args.text == ["-"] else " ".join(args.text)
+    lines = [re.sub(r"^[-*]\s+(\[ \]\s+)?", "", ln.strip()) for ln in text.splitlines()]
+    lines = [ln for ln in lines if ln]
+    if not lines:
+        die("nothing to capture")
+    store.pull()
+    inbox = store.path(store.settings["inbox"])
+    old = inbox.read_text(encoding="utf-8") if inbox.exists() else "# Inbox\n\n"
+    gap = "" if not old or old.endswith("\n") else "\n"
+    with inbox.open("a", encoding="utf-8") as f:
+        f.write((old if not inbox.exists() or inbox.stat().st_size == 0 else "") + gap
+                + "".join(f"- {ln}\n" for ln in lines))
+    for ln in lines:
+        print(f"captured: {ln}")
+    return store.push("Capture to inbox", [store.settings["inbox"]])
+
+
+def cmd_pull(store, args):
+    return store.pull()
+
+
+def cmd_save(store, args):
+    paths = [store.path(p).relative_to(store.root).as_posix() for p in args.paths]
+    if (store.root / INDEX).exists():
+        (store.root / INDEX).write_text(render_index(store), encoding="utf-8")
+        paths.append(INDEX)
+    return store.push(args.message, paths)
+
+
+def cmd_index(store, args):
+    text = render_index(store)
+    if args.stdout:
+        print(text, end="")
+    else:
+        (store.root / INDEX).write_text(text, encoding="utf-8")
+        print(f"wrote {store.root / INDEX}")
+
+
+def cmd_show(store, args):
+    """Print one text file from the store, so reading it needs no other permission."""
+    p = store.path(args.path)
+    if not p.is_file():
+        die(f"no file {args.path} in the store")
+    raw = p.read_bytes()
+    if b"\0" in raw[:4096]:
+        die(f"{args.path} isn't text; it's at {p}")
+    print(raw.decode("utf-8", "replace"), end="")
+
+
+def cmd_find(store, args):
+    words = [w.lower() for w in args.words]
+    described = {rel: (title, summary) for _, rel, title, summary, _ in entries(store)}
+    hits = []
+    for rel in store.files():
+        if rel == INDEX:
+            continue
+        title, summary = described.get(rel, (Path(rel).name, ""))
+        head = f"{rel} {title} {summary}".lower()
+        p = store.root / rel
+        body = ""
+        if p.stat().st_size <= store.settings["max_file_kb"] * 1024:
+            raw = p.read_bytes()
+            body = "" if b"\0" in raw[:4096] else raw.decode("utf-8", "replace")
+        low = body.lower()
+        if not all(w in head or w in low for w in words):
+            continue
+        score = sum(10 * (w in head) + min(low.count(w), 9) for w in words)
+        lines = [(i, ln.strip()) for i, ln in enumerate(body.splitlines(), 1)
+                 if any(w in ln.lower() for w in words)]
+        hits.append((-score, rel, summary, lines[:3]))
+    for _, rel, summary, lines in sorted(hits)[:args.limit]:
+        print(rel + (f": {summary}" if summary else ""))
+        for i, ln in lines:
+            print(f"    {i}: {ln[:160]}")
+    if not hits:
+        print("no matches")
+
+
+def items(text):
+    """Open list lines. The format examples in each file's intro aren't items."""
+    return [ln.strip() for ln in text.splitlines() if re.match(r"\s*- (?!\[x\])", ln, re.I)]
+
+
+def project_views(store):
+    """Return ({tag: view}, actions with no open project). Each view gathers all that carries its tag."""
+    s = store.settings
+    lists = {n: items(store.text(c["file"])) for n, c in s["categories"].items()}
+    outcomes = {}
+    for ln in lists.pop("projects", []):
+        for t in TAG.findall(ln)[:1]:
+            outcomes[t] = ln
+    files, done = store.files(), store.text(s["done"]).splitlines()
+    notes, ref = s["project_notes"].rstrip("/"), s["reference"].rstrip("/")
+    views = {}
+    for t, outcome in outcomes.items():
+        lines = [(name, ln) for name, lns in lists.items() for ln in lns if t in TAG.findall(ln)]
+        views[t] = {
+            "outcome": outcome, "lines": lines,
+            "stuck": not any(name in ("actions", "waiting") for name, _ in lines),
+            "files": [rel for rel in files if rel in (f"{notes}/{t}.md", f"{ref}/{t}.md")
+                      or rel.startswith(f"{ref}/{t}/")],
+            "done": [ln.strip() for ln in done if t in TAG.findall(ln)][:3],
+        }
+    return views, [ln for ln in lists.get("actions", []) if not set(TAG.findall(ln)) & set(outcomes)]
+
+
+def cmd_projects(store, args):
+    """Show each project whole: every line, note and file that carries its tag."""
+    if not store.category("projects"):
+        die("this store has no projects list")
+    views, plain = project_views(store)
+    want = args.tag.lstrip("+") if args.tag else None
+    if want and want not in views:
+        die(f"no open project tagged +{want}")
+    for v in [views[want]] if want else views.values():
+        print(v["outcome"])
+        for name, ln in v["lines"]:
+            print(f"  {name}: {ln}")
+        if v["stuck"]:
+            print("  NO NEXT STEP")
+        for rel in v["files"]:
+            print(f"  file: {rel}")
+        for ln in v["done"]:
+            print(f"  done: {ln}")
+    if not want:
+        if not views:
+            print("no open projects")
+        print(f"\nActions with no project: {len(plain)}")
+
+
+def broken_links(store):
+    out = []
+    for rel in store.files():
+        if not rel.endswith(".md") or rel == INDEX:
+            continue
+        text = re.sub(r"```.*?```|`[^`\n]*`", "", store.text(rel), flags=re.S)
+        for a, b in LINK.findall(text):
+            target = unquote((a or b).split("#")[0])
+            if not target or re.match(r"[a-z][a-z0-9+.-]*:", target, re.I):
+                continue
+            if not ((store.root / rel).parent / target).exists():
+                out.append(f"{rel} -> {target}")
+    return out
+
+
+def size_of(p):
+    files = [p] if p.is_file() else [f for f in p.rglob("*") if f.is_file() and not f.is_symlink()]
+    n = sum(f.stat().st_size for f in files)
+    return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, round(n / 1024))} KB"
+
+
+def cmd_survey(store, args):
+    """List everything in an old folder, without changing it."""
+    src = Path(args.folder).expanduser().resolve()
+    if not src.is_dir():
+        die(f"{src} isn't a folder")
+    if src == store.root or src in store.root.parents or store.root in src.parents:
+        die(f"{src} overlaps the store {store.root}; import needs two separate folders")
+
+    def ls(*flags):
+        r = subprocess.run(["git", "-C", str(src), "ls-files", "-z", *flags], capture_output=True, text=True)
+        if r.returncode:
+            die(f"can't list {src}: {r.stderr.strip()}")
+        return sorted(set(filter(None, r.stdout.split("\0"))))
+
+    if (src / ".git").exists():
+        groups = [("Files", ls("--cached")),
+                  ("Not committed: may exist only in this folder", ls("--others", "--exclude-standard")),
+                  ("Ignored by git: may exist only in this folder",
+                   ls("--others", "--ignored", "--exclude-standard", "--directory"))]
+    else:
+        names, bulky = [], []
+        for base, dirs, files in os.walk(src):
+            at = Path(base).relative_to(src)
+            bulky += [(at / d).as_posix() + "/" for d in dirs if d in SKIP_DIRS]
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+            names += [(at / f).as_posix() for f in files]
+        groups = [("Files", sorted(names)), ("Probably generated", sorted(bulky))]
+    for title, names in groups:
+        names = [n for n in names if (src / n).exists()]
+        if not names:
+            continue
+        print(f"{title} ({len(names)}):")
+        for n in names:
+            p, note = src / n, ""
+            if p.is_file() and n.endswith(".md"):
+                note = describe(n, p.read_text(encoding="utf-8", errors="replace"))[1]
+            print(f"  {n} ({size_of(p)})" + (f": {note}" if note else ""))
+
+
+def cmd_copy(store, args):
+    """Copy one file in exactly. Never overwrites, never touches the original."""
+    src = Path(args.source).expanduser().resolve()
+    if not src.is_file():
+        die(f"{src} isn't a file")
+    dest = store.path(args.dest)
+    if args.dest.endswith("/") or dest.is_dir():
+        dest = dest / src.name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with dest.open("xb") as f:
+            f.write(src.read_bytes())
+    except FileExistsError:
+        die(f"{dest.relative_to(store.root)} already exists; nothing copied")
+    print(f"copied to {dest.relative_to(store.root)}")
+
+
+def parse_date(ln, pattern=DATE):
+    m = pattern.search(ln)
+    try:
+        return dt.date.fromisoformat(m.group(m.lastindex or 0)) if m else None
+    except ValueError:
+        return None
+
+
+def loose_ends(store):
+    """Return [(kind, title, lines)]. Kind is inbox, attention or housekeeping."""
+    s, today, found = store.settings, dt.date.today(), []
+
+    def group(kind, title, lines):
+        if lines:
+            found.append((kind, title, lines))
+
+    def listed(name):
+        rel = store.category(name)
+        return items(store.text(rel)) if rel else []
+
+    group("inbox", "Inbox", items(store.text(s["inbox"])))
+    actions, waiting = listed("actions"), listed("waiting")
+    used = {t for ln in actions + waiting for t in TAG.findall(ln)}
+    projects = {t for ln in listed("projects") for t in TAG.findall(ln)[:1]}
+    group("attention", "Due", [ln for name in s["categories"] for ln in listed(name)
+                               if (d := parse_date(ln, DUE)) and d <= today])
+    if store.category("projects"):
+        group("attention", "Projects with no next step", [f"+{t}" for t in sorted(projects - used)])
+    group("attention", "Waiting too long", [ln for ln in waiting if (d := parse_date(ln))
+                                            and (today - d).days > s["waiting_days"]])
+    group("attention", f"Actions older than {s['action_days']} days",
+          [ln for ln in actions if (d := parse_date(ln, ADDED)) and (today - d).days > s["action_days"]])
+    if store.category("projects"):
+        group("housekeeping", "Tags with no project", [f"+{t}" for t in sorted(used - projects)])
+    group("housekeeping", "Actions with no added date", [ln for ln in actions if not ADDED.search(ln)])
+    group("housekeeping", "Broken links", broken_links(store))
+    group("housekeeping", "Notes with no summary", [rel for _, rel, _, _, ok in entries(store) if not ok])
+    group("housekeeping", f"Files over {s['max_file_kb']} KB",
+          [f"{rel} ({kb} KB)" for rel in store.files()
+           if (kb := (store.root / rel).stat().st_size // 1024) > s["max_file_kb"]])
+    return found
+
+
+def cmd_check(store, args):
+    found = loose_ends(store)
+    for _, title, lines in found:
+        print(f"{title}:")
+        for ln in lines:
+            print(f"  {ln}")
+    if not found:
+        print("no loose ends")
+
+
+def cmd_guide(args):
+    """Print plugin guidance, so skills needn't read files outside the store."""
+    root = Path(__file__).resolve().parent.parent
+    name = {"format": "docs/format.md", "process": "skills/notes/process-inbox/SKILL.md"}[args.name]
+    print((root / name).read_text(encoding="utf-8").replace("${CLAUDE_PLUGIN_ROOT}", str(root)), end="")
+
+
+def cmd_setup(args):
+    root = Path(args.store).expanduser().resolve()
+    sync = args.sync
+    if args.before or args.after:
+        sync = {k: v for k, v in (("before", args.before), ("after", args.after)) if v}
+    if args.create:
+        own = root / SETTINGS
+        s = {**DEFAULTS, **(read_json(own) if own.exists() else {})}
+        wanted = {s["inbox"]: "# Inbox\n\n", s["done"]: "# Done\n\n", s["review_log"]: "# Review log\n\n"}
+        for name, c in s["categories"].items():
+            wanted[c["file"]] = f"# {name.capitalize()}\n\n{c['holds']}.\n\n"
+        wanted[CUSTOM] = (Path(__file__).resolve().parent.parent / "docs" / CUSTOM).read_text(encoding="utf-8")
+        if not own.exists():
+            wanted[SETTINGS] = json.dumps(DEFAULTS, indent=2) + "\n"
+        for d in (s["project_notes"], s["reference"], s["scripts"]):
+            (root / d).mkdir(parents=True, exist_ok=True)
+        for rel, text in wanted.items():
+            p = root / rel
+            if not p.exists():
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+                print(f"created {rel}")
+    elif not root.is_dir():
+        die(f"{root} doesn't exist. Add --create to make a new store there")
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(json.dumps({"store": str(root), "sync": sync}, indent=2) + "\n", encoding="utf-8")
+    print(f"this machine now uses {root} (saved in {CONFIG})")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="notes", description="Plain-file second brain helper")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("setup", help="point this machine at a store")
+    c.add_argument("store")
+    c.add_argument("--create", action="store_true", help="add any missing files; never overwrites")
+    c.add_argument("--sync", choices=["auto", "git", "none"], default="auto")
+    c.add_argument("--before", help="custom command to run before reading")
+    c.add_argument("--after", help="custom command to run after a change")
+    c = sub.add_parser("guide", help="print how files are written, or how to process the inbox")
+    c.add_argument("name", choices=["format", "process"])
+    sub.add_parser("where", help="show the store and its settings").set_defaults(run=cmd_where)
+    c = sub.add_parser("capture", help="add lines to the inbox ('-' reads stdin)")
+    c.add_argument("text", nargs="+")
+    c.set_defaults(run=cmd_capture)
+    sub.add_parser("pull", help="get the latest copy").set_defaults(run=cmd_pull)
+    c = sub.add_parser("save", help="refresh the index if there is one, then sync these paths")
+    c.add_argument("-m", "--message", required=True)
+    c.add_argument("paths", nargs="+")
+    c.set_defaults(run=cmd_save)
+    c = sub.add_parser("index", help=f"write {INDEX}")
+    c.add_argument("--stdout", action="store_true", help="print it instead")
+    c.set_defaults(run=cmd_index)
+    c = sub.add_parser("show", help="print a text file from the store")
+    c.add_argument("path")
+    c.set_defaults(run=cmd_show)
+    c = sub.add_parser("find", help="search the store; every word must match")
+    c.add_argument("words", nargs="+")
+    c.add_argument("--limit", type=int, default=10)
+    c.set_defaults(run=cmd_find)
+    sub.add_parser("check", help="list loose ends").set_defaults(run=cmd_check)
+    c = sub.add_parser("projects", help="show projects with everything that carries their tag")
+    c.add_argument("tag", nargs="?")
+    c.set_defaults(run=cmd_projects)
+    c = sub.add_parser("copy", help="copy a file into the store; never overwrites")
+    c.add_argument("source")
+    c.add_argument("dest", help="path in the store; end with / for a folder")
+    c.set_defaults(run=cmd_copy)
+    c = sub.add_parser("survey", help="list an old folder's contents before importing from it")
+    c.add_argument("folder")
+    c.set_defaults(run=cmd_survey)
+    args = p.parse_args()
+    if args.cmd == "setup":
+        return cmd_setup(args)
+    if args.cmd == "guide":
+        return cmd_guide(args)
+    if args.run(Store(), args) is False:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
