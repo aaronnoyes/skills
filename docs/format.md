@@ -38,6 +38,36 @@ Only a project's next step or two go in the actions list. Later steps stay in
 the project's own file. When one of its actions is finished, ask what comes
 next: another action, something to wait for, or the project is done.
 
+A project's own file is a briefing for whoever picks it up next. Use only the
+headings it needs:
+
+```
+---
+summary: Plans and notes for fixing the car
+---
+
+# Fix the car
+
+## Where it stands
+
+Rewritten each time, in a few lines. Not a log.
+
+## Later steps
+
+- Book the MOT
+
+## Open questions
+
+- Is the exhaust covered by the warranty?
+
+## Decisions
+
+- 2026-12-23: Use Fred's garage, because the dealer costs twice as much
+```
+
+Actions and waiting lines stay in their lists, not here, so nothing is written
+twice.
+
 ## Finished, and not doing
 
 Both go in the done file, under a `## YYYY-MM-DD` heading, newest first:

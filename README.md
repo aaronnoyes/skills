@@ -42,6 +42,9 @@ still edit the files directly if your `CLAUDE.md` tells it to.
 - **[scan](skills/notes/scan/SKILL.md)**: Look through places you choose, such as Slack or Jira, for new items and for answers you're waiting on.
 - **[process-inbox](skills/notes/process-inbox/SKILL.md)**: Empty the inbox, with you deciding.
 - **[review-notes](skills/notes/review-notes/SKILL.md)**: "What am I forgetting?" Or go through `projects`, `actions`, `waiting`, `later`, or everything `weekly`.
+- **[work-on](skills/notes/work-on/SKILL.md)**: Orient a session in a project or action. From then on, Claude suggests updates
+  to your notes and makes them only if you say yes.
+- **[update-project](skills/notes/update-project/SKILL.md)**: Record what a session finished, found out or decided. Works without `/work-on` too.
 
 **Model-invoked:** Claude can start these when the task fits.
 

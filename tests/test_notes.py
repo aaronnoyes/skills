@@ -44,7 +44,8 @@ class Case(unittest.TestCase):
 
     def test_guides_work_without_a_store(self):
         self.assertIn("## Projects", self.run_it("guide", "format"))
-        self.assertNotIn("${CLAUDE", self.run_it("guide", "process"))
+        for name in ("process", "update"):
+            self.assertNotIn("${CLAUDE", self.run_it("guide", name))
 
     def test_create_never_overwrites(self):
         self.store.mkdir()

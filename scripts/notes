@@ -497,7 +497,8 @@ def cmd_check(store, args):
 def cmd_guide(args):
     """Print plugin guidance, so skills needn't read files outside the store."""
     root = Path(__file__).resolve().parent.parent
-    name = {"format": "docs/format.md", "process": "skills/notes/process-inbox/SKILL.md"}[args.name]
+    name = {"format": "docs/format.md", "process": "skills/notes/process-inbox/SKILL.md",
+            "update": "skills/notes/update-project/SKILL.md"}[args.name]
     print((root / name).read_text(encoding="utf-8").replace("${CLAUDE_PLUGIN_ROOT}", str(root)), end="")
 
 
@@ -539,8 +540,8 @@ def main():
     c.add_argument("--sync", choices=["auto", "git", "none"], default="auto")
     c.add_argument("--before", help="custom command to run before reading")
     c.add_argument("--after", help="custom command to run after a change")
-    c = sub.add_parser("guide", help="print how files are written, or how to process the inbox")
-    c.add_argument("name", choices=["format", "process"])
+    c = sub.add_parser("guide", help="print how files are written, or how to process the inbox or update a project")
+    c.add_argument("name", choices=["format", "process", "update"])
     sub.add_parser("where", help="show the store and its settings").set_defaults(run=cmd_where)
     c = sub.add_parser("capture", help="add lines to the inbox ('-' reads stdin)")
     c.add_argument("text", nargs="+")

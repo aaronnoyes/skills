@@ -1,6 +1,6 @@
 {
   "name": "aaronnoyes-skills",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Aaron Noyes's agent skills. So far: a plain-file second brain with an inbox, a few lists and notes you can find again.",
   "author": {
     "name": "Aaron Noyes",
@@ -14,6 +14,8 @@
     "./skills/notes/scan",
     "./skills/notes/process-inbox",
     "./skills/notes/review-notes",
+    "./skills/notes/work-on",
+    "./skills/notes/update-project",
     "./skills/notes/find-notes",
     "./skills/notes/import-notes"
   ]
